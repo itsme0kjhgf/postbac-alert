@@ -1,0 +1,46 @@
+name: Post-bac alert
+
+# Runs for FREE on GitHub's servers.
+# Public repos = unlimited minutes. Private repos = 2000 free min/month.
+# This job uses ~2-3 min/day = ~75 min/month.
+
+on:
+  schedule:
+    # 9pm Africa/Casablanca = 20:00 UTC (Morocco is UTC+1 year-round since 2024)
+    - cron: "0 20 * * *"
+  workflow_dispatch: {} # lets you trigger it manually from the Actions tab
+
+permissions:
+  contents: write # needed so the script can commit the updated state.json
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Africa/Casablanca # logs in Morocco local time
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run scraper
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          # Years to keep (defaults to 2026,2027,2028 in scraper.py if not set).
+          # Change this next year when you move on to bac 2028.
+          TARGET_YEARS: ${{ vars.TARGET_YEARS }}
+        run: python scraper.py
+
+      - name: Commit updated state
+        run: |
+          git config user.name "postbac-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add state.json
+          git diff --staged --quiet || git commit -m "chore: update state [skip ci]"
+          git push
