@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -34,8 +35,10 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 
-# Free Groq model — generous free tier (14,400 req/day, 500K tokens/day)
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
+# Free Groq model — openai/gpt-oss-120b is more capable for classification
+# Free tier: 30 RPM, 1000 RPD, 8K TPM, 200K TPD (more than enough for ~5-20 req/day)
+# Alternative cheaper model: "llama-3.1-8b-instant" (14,400 RPD, less capable)
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 STATE_FILE = Path(__file__).parent / "state.json"
@@ -46,23 +49,28 @@ NO_INFO_THRESHOLD_DAYS = 7
 # ====================================================================
 # YEAR FILTER — only alert on items relevant to the current bac cohort
 # ====================================================================
-# The user is in terminale (2nd bac) during the 2026-2027 school year, will
-# take bac 2027 in June 2027, and will start university in September 2027
-# (academic year 2027-2028).
+# Moroccan sites label concours by the school year they are held in:
+#   "Concours 2026-2027" = held during 2026-2027 school year (Sept 2026 - June 2027)
+#                        → for admission in academic year 2027-2028
+#   "Concours 2027-2028" = held during 2027-2028 school year (Sept 2027 - June 2028)
+#                        → for admission in academic year 2028-2029
 #
-# Moroccan sites label concours by the school year they are held in, so:
-#   "Concours 2026-2027" = held during 2026-2027 school year
-#                        = for admission in academic year 2027-2028
-#                        = RELEVANT to the user (this is what they want)
-#   "Concours 2025-2026" = held during 2025-2026 school year (last year)
-#                        = for admission in academic year 2026-2027 (already started)
-#                        = NOT relevant, should be filtered out
+# ⚠️  READ THIS TO PICK THE RIGHT YEARS ⚠️
 #
-# We accept any item whose title contains at least one of TARGET_YEARS.
-# Items with no year at all are kept (let Groq decide).
-# Items with only old years (<= 2025) are dropped.
+# If you are in TERMINALE right now (Dec 2026) and will take BAC in June 2027:
+#   → You want TARGET_YEARS = 2026,2027,2028
+#   → The concours you need to apply to NOW are labelled "2026-2027"
+#     (they're held this school year, for admission in Sept 2027)
+#   → Filtering them out means you'll miss every current concours
 #
-# Override via env var TARGET_YEARS="2026,2027,2028" if needed.
+# If you are in PREMIÈRE right now (Dec 2026) and will take BAC in June 2028:
+#   → You want TARGET_YEARS = 2027,2028,2029
+#   → You want concours labelled "2027-2028" (held next school year)
+#   → Current "2026-2027" items are not for you
+#
+# Default below is for a TERMINALE student. Change via the TARGET_YEARS
+# env var (GitHub repo → Settings → Secrets and variables → Actions →
+# Variables → add TARGET_YEARS = "2027,2028,2029").
 TARGET_YEARS = set(
     int(y.strip())
     for y in os.environ.get("TARGET_YEARS", "2026,2027,2028").split(",")
@@ -177,26 +185,26 @@ def is_relevant_year(title):
     """
     Decide if a title is for the current bac cohort.
 
-    Logic:
-      1. Find year ranges like "2026-2027". A range is relevant if its START
-         year (the smaller one) is >= MIN_RELEVANT_YEAR. So "2025-2026" → past,
-         "2026-2027" → current, "2027-2028" → next (also relevant).
-      2. If title has any year range AND all ranges are old → DROP the item,
-         even if it also mentions a current standalone year (because the
-         concours itself is past; the standalone year is probably a results
-         or publication date, not the concours year).
+    Logic (stricter v4 — only keep items whose year range STARTS in TARGET_YEARS):
+      1. Find year ranges like "2026-2027", "2027/2028", "2027-2026" (Arabic RTL).
+         A range is relevant if its START year (smaller one) is in TARGET_YEARS.
+         So with TARGET_YEARS={2027,2028,2029}:
+           - "2027-2028" → start=2027 → RELEVANT
+           - "2026-2027" → start=2026 → NOT relevant (filtered out)
+      2. If title has any year range AND none start in TARGET_YEARS → DROP,
+         even if it also mentions a current standalone year.
       3. If no ranges, check standalone years against TARGET_YEARS.
       4. If no ranges and no standalone years → keep (let Groq decide).
-      5. If only old standalone years → drop.
+      5. If only standalone years not in TARGET_YEARS → drop.
     """
     ranges = extract_year_ranges(title)
 
     if ranges:
-        # If any range is current/relevant, keep
+        # If any range starts in TARGET_YEARS, keep
         for start, _end in ranges:
-            if start >= MIN_RELEVANT_YEAR:
+            if start in TARGET_YEARS:
                 return True
-        # All ranges are old — drop, even if standalone years exist
+        # All ranges start outside TARGET_YEARS — drop
         return False
 
     # No ranges — check standalone years
@@ -207,10 +215,7 @@ def is_relevant_year(title):
     if standalone_years & TARGET_YEARS:
         return True
 
-    if all(y < MIN_RELEVANT_YEAR for y in standalone_years):
-        return False
-
-    return True
+    return False
 
 
 # ====================================================================
@@ -284,7 +289,9 @@ def verify_with_groq(items):
                     {"role": "user", "content": user_msg},
                 ],
                 "temperature": 0.0,
-                "max_tokens": 800,
+                "max_tokens": 1500,
+                # gpt-oss-120b supports structured outputs — force JSON mode
+                "response_format": {"type": "json_object"},
             },
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
             timeout=45,
@@ -344,24 +351,40 @@ def save_state(state):
 # NOTIFICATIONS
 # ====================================================================
 
-def send_ntfy(title, body, priority="high", tags="tada,morocco"):
+# When more than this many items are new in one run, send a single summary
+# notification instead of one-per-item (to avoid spamming the user).
+MAX_INDIVIDUAL_NOTIFICATIONS = 5
+
+# Emoji + label per kind
+KIND_META = {
+    "concours":   {"emoji": "🏆", "label": "Concours",   "tag": "trophy"},
+    "bourse":     {"emoji": "💰", "label": "Bourse",     "tag": "moneybag"},
+    "evenement":  {"emoji": "📅", "label": "Événement",  "tag": "calendar"},
+}
+
+
+def send_ntfy(title, body, priority="high", tags="tada,morocco", click_url=None):
+    """Send a push notification via ntfy.sh. If click_url is set, tapping the
+    notification on the phone opens that URL."""
     if not NTFY_TOPIC:
         print("[ntfy] NTFY_TOPIC not set — skipping (fine for local test).")
         return False
     url = f"https://ntfy.sh/{NTFY_TOPIC}"
+    headers = {
+        "Title": title.encode("utf-8"),
+        "Priority": priority,
+        "Tags": tags,
+    }
+    if click_url:
+        headers["Click"] = click_url
     req = urllib.request.Request(
         url,
         data=body.encode("utf-8"),
         method="POST",
-        headers={
-            "Title": title.encode("utf-8"),
-            "Priority": priority,
-            "Tags": tags,
-        },
+        headers=headers,
     )
     try:
         urllib.request.urlopen(req, timeout=15)
-        print(f"[ntfy] sent -> {title}")
         return True
     except Exception as e:
         print(f"[ntfy] failed: {e}")
@@ -387,9 +410,75 @@ def send_telegram(title, body):
         print(f"[telegram] failed: {e}")
 
 
-def notify(title, body, priority="high", tags="tada,morocco"):
-    ok = send_ntfy(title, body, priority=priority, tags=tags)
+def notify(title, body, priority="high", tags="tada,morocco", click_url=None):
+    """Send a notification through all configured channels."""
+    ok = send_ntfy(title, body, priority=priority, tags=tags, click_url=click_url)
     send_telegram(title, body)
+    return ok
+
+
+def notify_item(item, ai_reason=None):
+    """Send a single nice notification for one item.
+
+    Format:
+      Title:  🏆 Concours: <short title>
+      Body:   <full title>
+              🔗 https://...
+              🤖 AI: <reason>
+      Tap action: opens the article URL
+    """
+    kind = item.get("kind", "info")
+    meta = KIND_META.get(kind, {"emoji": "ℹ️", "label": "Info", "tag": "information_source"})
+    emoji = meta["emoji"]
+    label = meta["label"]
+
+    # Short title for the notification title bar (truncate at ~80 chars)
+    short_title = item["title"][:80]
+    if len(item["title"]) > 80:
+        short_title = short_title.rstrip() + "…"
+
+    title = f"{emoji} {label}: {short_title}"
+
+    # Build body
+    body_lines = [item["title"]]
+    if ai_reason:
+        body_lines.append("")
+        body_lines.append(f"🤖 AI: {ai_reason}")
+    body = "\n".join(body_lines)
+
+    tags = f"{meta['tag']},morocco"
+    ok = notify(title, body, priority="high", tags=tags, click_url=item["url"])
+    if ok:
+        print(f"[ntfy] sent: {title[:70]}")
+    return ok
+
+
+def notify_summary(items, ai_used):
+    """Send a single summary notification when there are too many new items
+    to send individually. Used for the first run / bulk discovery."""
+    n = len(items)
+    title = f"📊 {n} nouveaux post-bac détectés"
+    body_lines = [
+        f"{n} nouveaux éléments trouvés dans cette exécution.",
+        f"Pour éviter le spam, seuls les {MAX_INDIVIDUAL_NOTIFICATIONS} premiers sont listés ici.",
+        f"Les prochaines exécutions enverront une notification par élément (avec lien cliquable).",
+        "",
+    ]
+    if ai_used:
+        body_lines.append("🤖 Vérification IA: activée")
+    else:
+        body_lines.append("⚠️ Vérification IA: désactivée (configurez GROQ_API_KEY)")
+    body_lines.append("")
+    body_lines.append("── Premiers éléments ──")
+    for item in items[:MAX_INDIVIDUAL_NOTIFICATIONS]:
+        meta = KIND_META.get(item["kind"], {"emoji": "ℹ️"})
+        body_lines.append(f"{meta['emoji']} {item['title'][:90]}")
+    if n > MAX_INDIVIDUAL_NOTIFICATIONS:
+        body_lines.append(f"… et {n - MAX_INDIVIDUAL_NOTIFICATIONS} autres")
+    body = "\n".join(body_lines)
+    ok = notify(title, body, priority="default", tags="bar_chart,morocco")
+    if ok:
+        print(f"[ntfy] sent summary: {title}")
     return ok
 
 
@@ -443,40 +532,48 @@ def main():
             print(f"[{source['name']}] fetch FAILED: {e}")
 
     # 2. Verify new items with Groq (if available)
+    ai_used = False
     if all_new:
         titles_for_ai = {s: all_new[s]["title"] for s in all_new}
         verifications = verify_with_groq(titles_for_ai)
 
         if verifications is not None:
+            ai_used = True
             # Filter — keep only items Groq marked as relevant
             filtered = {}
             for slug, info in all_new.items():
                 v = verifications.get(slug, {"relevant": True, "reason": "unverified"})
                 if v["relevant"]:
-                    info["reason"] = v["reason"]
+                    info["ai_reason"] = v["reason"]
+                    verdict = "✓" if v["reason"] != "unverified" else "?"
+                    print(f"  [AI {verdict}] {info['title'][:60]} — {v['reason'][:50]}")
                     filtered[slug] = info
                 else:
-                    print(f"  [groq SKIP] {info['title'][:70]} ({v['reason'][:60]})")
+                    print(f"  [AI ✗ FILTERED] {info['title'][:60]} — {v['reason'][:50]}")
             all_new = filtered
+        else:
+            print("[groq] AI verification skipped — alerting on all year-filtered items")
 
     # 3. Send alerts for new items
     alert_sent = False
     if all_new:
-        print(f"\n>>> {len(all_new)} NEW relevant item(s) found — sending alert")
-        lines = []
-        for slug, info in all_new.items():
-            kind_label = {
-                "concours": "🏆 Concours",
-                "bourse": "💰 Bourse",
-                "evenement": "📅 Événement",
-            }.get(info["kind"], "ℹ️ Info")
-            lines.append(f"{kind_label}: {info['title']}")
-            lines.append(f"   {info['url']}")
-            lines.append("")
+        n = len(all_new)
+        print(f"\n>>> {n} NEW relevant item(s) found — sending alert(s)")
+        print(f">>> AI verification: {'ENABLED' if ai_used else 'DISABLED (no GROQ_API_KEY)'}")
 
-        title = f"📢 {len(all_new)} nouveau(x) post-bac au Maroc"
-        body = "\n".join(lines).strip()
-        alert_sent = notify(title, body, priority="high", tags="tada,morocco")
+        if n > MAX_INDIVIDUAL_NOTIFICATIONS:
+            # Too many new items — send a single summary notification
+            print(f">>> {n} > {MAX_INDIVIDUAL_NOTIFICATIONS} — sending summary notification")
+            alert_sent = notify_summary(list(all_new.values()), ai_used=ai_used)
+        else:
+            # Send one nice notification per item
+            for i, (slug, info) in enumerate(all_new.items()):
+                print(f"  [{i+1}/{n}] notifying: {info['title'][:60]}")
+                notify_item(info, ai_reason=info.get("ai_reason"))
+                if i < n - 1:
+                    time.sleep(1.5)  # small delay so notifications don't all arrive at once
+            alert_sent = True
+
         if alert_sent:
             state["last_alert_date"] = today_iso()
     else:
